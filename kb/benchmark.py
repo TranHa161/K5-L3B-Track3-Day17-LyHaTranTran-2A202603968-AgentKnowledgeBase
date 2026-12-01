@@ -72,7 +72,8 @@ def judge(q: dict, answer: str) -> dict:
     if not answer.strip():
         return {"score": 0.0, "reason": "empty answer"}
 
-    reference = q.get("reference") or q.get("answer") or q.get("gold_answer") or ""
+    exp = q.get("expected", "")
+    reference = "; ".join(str(x) for x in exp) if isinstance(exp, list) else str(exp)
     prompt = (f"Question: {q['question']}\n\n"
               f"Reference answer: {reference}\n\n"
               f"Answer to grade:\n{answer}")
@@ -87,6 +88,7 @@ def judge(q: dict, answer: str) -> dict:
         s = 0.0
     score = float(min((0, 0.5, 1), key=lambda a: abs(a - s)))
     return {"score": score, "reason": str(data.get("reason") or "no reason given")}
+
 
 
 # --------------------------------------------------------------------------- run
