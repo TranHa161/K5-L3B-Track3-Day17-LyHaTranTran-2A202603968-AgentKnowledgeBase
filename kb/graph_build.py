@@ -38,6 +38,7 @@ RELATIONS = {
     "PART_OF": "X is a sub-feature or component of Y",
 }
 TRIPLE_FILE = config.OUT / "triples.jsonl"
+MAX_PAGE_CHARS = 16000          # keep one extraction call bounded on very long pages
 
 EXTRACT_SYSTEM = f"""You extract a knowledge graph from one page of the Graph Nexus JavaScript SDK docs.
 Allowed entity types: {", ".join(ENTITY_TYPES)}.
@@ -82,8 +83,69 @@ def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
     Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
     Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    slugs = {p["slug"] for p in pages}
+
+    def link_slug(link: str) -> str | None:
+        """'../graph-nexus-x.html#anchor' -> 'graph-nexus-x' (only if that page exists)."""
+        if not link:
+            return None
+        if link in slugs:
+            return link
+        s = link.split("#")[0].split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+        s = re.sub(r"\.(md|html?)$", "", s)
+        return s if s in slugs else None
+
+    def edge(u, v, rel, source):
+        g.add_edge(u, v, relation=rel, layer="deterministic", source=source)
+
+    # --- Page + Section nodes, IN_SECTION
+    for p in pages:
+        pid, section = f"page:{p['slug']}", p.get("section") or "unknown"
+        sid = f"section:{section}"
+        g.add_node(pid, type="Page", label=p.get("title") or p["slug"],
+                   title=p.get("title") or p["slug"], section=section)
+        if sid not in g:
+            g.add_node(sid, type="Section", label=section)
+        edge(pid, sid, "IN_SECTION", p["slug"])
+
+    # --- NEXT: explicit "next" metadata if the crawl has it, else reading order inside a section
+    has_next_meta = any(q.get("next") for q in pages)
+    last_in_section: dict[str, str] = {}
+    for p in pages:
+        if has_next_meta:
+            nxt = link_slug(p.get("next") or "")
+            if nxt and nxt != p["slug"]:
+                edge(f"page:{p['slug']}", f"page:{nxt}", "NEXT", p["slug"])
+        else:
+            sec = p.get("section") or "unknown"
+            if sec in last_in_section:
+                prev = last_in_section[sec]
+                edge(f"page:{prev}", f"page:{p['slug']}", "NEXT", prev)
+            last_in_section[sec] = p["slug"]
+
+    # --- LINKS_TO (only to existing pages, once per pair, no self-links)
+    for p in pages:
+        targets = []
+        for link in p.get("links") or []:
+            t = link_slug(link)
+            if t and t != p["slug"] and t not in targets:
+                targets.append(t)
+        for t in targets:
+            edge(f"page:{p['slug']}", f"page:{t}", "LINKS_TO", p["slug"])
+
+    # --- Symbol / Object nodes, MENTIONS, MEMBER_OF
+    for p in pages:
+        for s in dict.fromkeys(p.get("symbols") or []):          # dedupe, keep order
+            sym = f"sym:{s}"
+            if sym not in g:
+                g.add_node(sym, type="Symbol", label=s)
+                if "." in s:                                     # Chart.load -> Chart
+                    obj_name = s.split(".", 1)[0]
+                    obj = f"obj:{obj_name}"
+                    if obj not in g:
+                        g.add_node(obj, type="Object", label=obj_name)
+                    edge(sym, obj, "MEMBER_OF", "api")
+            edge(f"page:{p['slug']}", sym, "MENTIONS", p["slug"])
 
 
 # ------------------------------------------------------------------ (b) layer
@@ -91,8 +153,39 @@ def extract_triples(page: dict) -> list[dict]:
     """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
     relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
     "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    text = page.get("markdown") or ""
+    prompt = (f"Page: {page.get('title', page['slug'])}  [{page['slug']}]\n"
+              f"Section: {page.get('section', '')}\n\n{text[:MAX_PAGE_CHARS]}")
+    reply = llm.chat(prompt, system=EXTRACT_SYSTEM, tier="strong")
+    reply = reply if isinstance(reply, str) else getattr(reply, "text", str(reply))
+    data = llm.parse_json(reply, default=[])
+    if isinstance(data, dict):                       # {"triples": [...]} instead of a bare array
+        data = data.get("triples") or next((v for v in data.values() if isinstance(v, list)), [])
+    if not isinstance(data, list):
+        return []
+
+    out, seen = [], set()
+    for t in data:
+        if not isinstance(t, dict):
+            continue
+        head, tail = str(t.get("head") or "").strip(), str(t.get("tail") or "").strip()
+        rel = str(t.get("relation") or "").strip().upper().replace(" ", "_")
+        evidence = str(t.get("evidence") or "").strip()
+        if not head or not tail or rel not in RELATIONS or canon(head) == canon(tail):
+            continue
+        if not evidence_ok(evidence, text):           # anti-hallucination: quote must be on the page
+            continue
+        types = []
+        for key in ("head_type", "tail_type"):
+            typ = str(t.get(key) or "").strip().capitalize()
+            types.append(typ if typ in ENTITY_TYPES else "Feature")
+        sig = (canon(head), rel, canon(tail))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append({"head": head, "head_type": types[0], "relation": rel, "tail": tail,
+                    "tail_type": types[1], "evidence": evidence, "source": page["slug"]})
+    return out[:12]
 
 
 def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
@@ -138,8 +231,37 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
         neighbours; attribute weight = number shared.
     Use layer="derived".
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    # 1) MENTIONED_IN: every endpoint of an llm edge -> the page it came from
+    pairs = set()
+    for u, v, d in g.edges(data=True):
+        if d.get("layer") != "llm":
+            continue
+        page = f"page:{d.get('source')}"
+        if page not in g:
+            continue
+        for n in (u, v):
+            if not n.startswith("page:"):
+                pairs.add((n, page))
+    for n, page in sorted(pairs):
+        g.add_edge(n, page, relation="MENTIONED_IN", layer="derived", source=page[len("page:"):])
+
+    # 2) concepts[page] = targets of its MENTIONS edges ∪ sources of MENTIONED_IN edges into it
+    concepts: dict[str, set] = defaultdict(set)
+    for u, v, d in g.edges(data=True):
+        rel = d.get("relation")
+        if rel == "MENTIONS" and u.startswith("page:"):
+            concepts[u].add(v)
+        elif rel == "MENTIONED_IN" and v.startswith("page:"):
+            concepts[v].add(u)
+
+    # 3) RELATED both directions when two pages share >= min_shared concepts
+    pages = sorted(concepts)
+    for i, a in enumerate(pages):
+        for b in pages[i + 1:]:
+            w = len(concepts[a] & concepts[b])
+            if w >= min_shared:
+                g.add_edge(a, b, relation="RELATED", layer="derived", weight=w, source="derived")
+                g.add_edge(b, a, relation="RELATED", layer="derived", weight=w, source="derived")
 
 
 # --------------------------------------------------------- stretch: similar layer
@@ -153,8 +275,34 @@ def similar_layer(g: nx.MultiDiGraph, min_jaccard: float = 0.5, min_pages: int =
     Returns the number of similar pairs (each pair adds two edges).
     Only runs with `python -m kb.graph_build --similar`, so the default graph stays unchanged.
     """
-    # Part 5 — TODO: (stretch) Jaccard of the page sets of same-type concepts
-    raise NotImplementedError("TODO(Part 5): (stretch) Jaccard of the page sets of same-type concepts")
+    pages_of: dict[str, set] = defaultdict(set)
+    for u, v, d in g.edges(data=True):
+        rel = d.get("relation")
+        if rel == "MENTIONS":
+            pages_of[v].add(u)
+        elif rel == "MENTIONED_IN":
+            pages_of[u].add(v)
+
+    concept_types = {"Symbol", *ENTITY_TYPES}
+    groups: dict[str, list] = defaultdict(list)
+    for n, ps in pages_of.items():
+        typ = g.nodes[n].get("type")
+        if typ in concept_types and len(ps) >= min_pages:
+            groups[typ].append(n)
+
+    count = 0
+    for typ, nodes in groups.items():
+        nodes.sort()
+        for i, a in enumerate(nodes):
+            for b in nodes[i + 1:]:
+                pa, pb = pages_of[a], pages_of[b]
+                jac = len(pa & pb) / len(pa | pb)
+                if jac >= min_jaccard:
+                    w = round(jac, 2)
+                    g.add_edge(a, b, relation="SIMILAR_TO", layer="similar", weight=w, source="similar")
+                    g.add_edge(b, a, relation="SIMILAR_TO", layer="similar", weight=w, source="similar")
+                    count += 1
+    return count
 
 
 # ------------------------------------------------------------------- build

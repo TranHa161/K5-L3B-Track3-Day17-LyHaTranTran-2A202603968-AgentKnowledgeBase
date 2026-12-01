@@ -84,23 +84,112 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    default = {"sufficient": False, "missing": "", "action": "answer", "arg": ""}
+    prompt = (
+        f"Question:\n{question}\n\n"
+        f"Previous actions:\n{json.dumps(history, ensure_ascii=False)}\n\n"
+        f"Evidence so far:\n{_context(evidence) or '(none)'}"
+    )
+    raw = llm.chat(tier="fast", system=JUDGE_SYSTEM, prompt=prompt)
+
+    try:
+        data = llm.parse_json(raw) if hasattr(llm, "parse_json") else json.loads(raw)
+    except Exception:
+        return default
+
+    if not isinstance(data, dict):
+        return default
+
+    sufficient = bool(data.get("sufficient", False))
+    action = str(data.get("action", "answer")).strip()
+    if action not in {"answer", "search", "open_page", "follow_links"}:
+        action = "answer"
+    if sufficient:
+        action = "answer"
+
+    return {
+        "sufficient": sufficient,
+        "missing": str(data.get("missing", "") or ""),
+        "action": action,
+        "arg": str(data.get("arg", "") or ""),
+    }
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
     """Run the loop. Returns {answer, pages, steps, sufficient, trace, context_tokens}.
 
-    1. Start with tool_search(question).
-    2. Up to max_steps times: verdict = judge(...); append it to the trace; stop if it says answer;
+1. Start with tool_search(question).
+2. Up to max_steps times: verdict = judge(...); append it to the trace; stop if it says answer;
        otherwise run TOOLS[action](arg) and add new items to the evidence (dedupe by id).
        If an action adds nothing new, stop (the agent is stuck).
-    3. generate(question, context). Record whether the last verdict was sufficient: that is the
+3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence: dict[str, dict] = {}
+    seen_pages: list[str] = []
+    history: list[dict] = []
+    trace: list[dict] = []
 
+    def add_items(items: list[dict]) -> list[str]:
+        added_ids: list[str] = []
+        for item in items:
+            item_id = item.get("id")
+            if not item_id or item_id in evidence:
+                continue
+            evidence[item_id] = item
+            slug = item.get("slug")
+            if slug and slug not in seen_pages:
+                seen_pages.append(slug)
+            added_ids.append(item_id)
+        return added_ids
+
+    add_items(tool_search(question))
+
+    steps = 0
+    sufficient = False
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, history)
+        sufficient = bool(verdict["sufficient"])
+        steps += 1
+
+        action = verdict["action"]
+        arg = verdict["arg"].strip()
+
+        if sufficient or action == "answer":
+            trace.append({**verdict, "added": []})
+            break
+
+        tool_fn = TOOLS.get(action)
+        if tool_fn is None or not arg:
+            trace.append({**verdict, "added": []})
+            break
+
+        added_ids = add_items(tool_fn(arg))
+        trace.append({**verdict, "added": added_ids})
+        history.append({"step": steps, "action": action, "arg": arg, "added": len(added_ids)})
+        if not added_ids:
+            break
+
+    context = _context(evidence)
+    gen_out = generate(question, context)
+    if isinstance(gen_out, dict):
+        answer_text = gen_out.get("answer", "")
+        context_tokens = gen_out.get("context_tokens")
+    else:
+        answer_text = str(gen_out)
+        context_tokens = None
+
+    if context_tokens is None:
+        context_tokens = llm.count_tokens(context) if hasattr(llm, "count_tokens") else len(context) // 4
+
+    return {
+        "answer": answer_text,
+        "pages": seen_pages,
+        "steps": steps,
+        "sufficient": sufficient,
+        "trace": trace,
+        "context_tokens": context_tokens,
+    }
 
 if __name__ == "__main__":
     q = " ".join(sys.argv[1:]) or "Can I use the 3D view together with map mode?"
